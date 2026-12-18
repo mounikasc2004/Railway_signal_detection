@@ -1,0 +1,46 @@
+Image,True_Label,Predicted,Status
+signal_01.jpg,DOUBLE YELLOW,UNKNOWN,Incorrect
+signal_02.jpg,DOUBLE YELLOW,YELLOW,Incorrect
+signal_03.jpg,DOUBLE YELLOW,UNKNOWN,Incorrect
+signal_04.jpg,DOUBLE YELLOW,DOUBLE YELLOW,Correct
+signal_05.jpg,DOUBLE YELLOW,UNKNOWN,Incorrect
+signal_06.jpg,DOUBLE YELLOW,UNKNOWN,Incorrect
+signal_01.jpg,GREEN,UNKNOWN,Incorrect
+signal_02.jpg,GREEN,UNKNOWN,Incorrect
+signal_03.jpg,GREEN,UNKNOWN,Incorrect
+signal_04.jpg,GREEN,UNKNOWN,Incorrect
+signal_05.jpg,GREEN,UNKNOWN,Incorrect
+signal_06.jpg,GREEN,UNKNOWN,Incorrect
+signal_07.jpg,GREEN,UNKNOWN,Incorrect
+signal_08.jpg,GREEN,UNKNOWN,Incorrect
+signal_09.jpg,GREEN,UNKNOWN,Incorrect
+signal_10.jpg,GREEN,UNKNOWN,Incorrect
+signal_11.jpg,GREEN,UNKNOWN,Incorrect
+signal_12.jpg,GREEN,UNKNOWN,Incorrect
+signal_13.jpg,GREEN,UNKNOWN,Incorrect
+signal_14.jpg,GREEN,UNKNOWN,Incorrect
+signal_01.jpg,RED,UNKNOWN,Incorrect
+signal_02.jpg,RED,UNKNOWN,Incorrect
+signal_03.jpg,RED,UNKNOWN,Incorrect
+signal_04.jpg,RED,UNKNOWN,Incorrect
+signal_05.jpg,RED,UNKNOWN,Incorrect
+signal_06.jpg,RED,UNKNOWN,Incorrect
+signal_07.jpg,RED,UNKNOWN,Incorrect
+signal_08.jpg,RED,RED,Correct
+signal_09.jpg,RED,UNKNOWN,Incorrect
+signal_10.jpg,RED,UNKNOWN,Incorrect
+signal_11.jpg,RED,UNKNOWN,Incorrect
+signal_12.jpg,RED,UNKNOWN,Incorrect
+signal_13.jpg,RED,UNKNOWN,Incorrect
+signal_14.jpg,RED,RED,Correct
+signal_15.jpg,RED,UNKNOWN,Incorrect
+signal_01.jpg,YELLOW,UNKNOWN,Incorrect
+signal_02.jpg,YELLOW,UNKNOWN,Incorrect
+signal_03.jpg,YELLOW,UNKNOWN,Incorrect
+signal_04.jpg,YELLOW,UNKNOWN,Incorrect
+signal_05.jpg,YELLOW,YELLOW,Correct
+signal_06.jpg,YELLOW,UNKNOWN,Incorrect
+signal_07.jpg,YELLOW,UNKNOWN,Incorrect
+signal_08.jpg,YELLOW,UNKNOWN,Incorrect
+signal_09.jpg,YELLOW,UNKNOWN,Incorrect
+signal_10.jpg,YELLOW,UNKNOWN,Incorrect
