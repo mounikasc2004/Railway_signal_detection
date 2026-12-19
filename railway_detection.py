@@ -69,7 +69,7 @@ BGR = {"red": (0, 0, 255), "yellow": (0, 255, 255), "green": (0, 200, 0)}
 # and surrounded by more foliage - so the "dark surround" test removes them.
 STRICT = dict(s_min=90, v_min=190, core_v=215, ring_max=120,
               contrast_min=90, circ=0.60)
-RELAXED = dict(s_min=60, v_min=150, core_v=180, ring_max=150,
+RELAXED = dict(s_min=50, v_min=150, core_v=180, ring_max=150,
                contrast_min=50, circ=0.50)
 
 
@@ -87,7 +87,7 @@ def folder_to_category(name):
         return "RED"
     if "green" in key:
         return "GREEN"
-    if "unknown" in key:
+    if "unk" in key:                 # Unknown / Unkown (typo) / unknown_images
         return "UNKNOWN"
     return None
 
@@ -142,27 +142,30 @@ def colour_masks(hsv, s_min, v_min):
         return cv2.inRange(hsv, np.array([h1, s_min, v_min]),
                            np.array([h2, 255, 255]))
 
-    red = cv2.bitwise_or(rng(0, 11), rng(165, 179))
-    yellow = rng(12, 35)
-    green = rng(40, 100)
+    # orange-red LED lamps (hue ~8-13) belong to RED; amber/yellow starts at 14
+    red = cv2.bitwise_or(rng(0, 13), rng(165, 179))
+    yellow = rng(14, 35)
+    green = rng(38, 105)
     return {"red": red, "yellow": yellow, "green": green}
 
 
 # =====================================================================
 # 4. LAMP DETECTION (small + round + bright + dark surround)
 # =====================================================================
-def extract_lamps(hsv, colour, mask, P):
+def extract_lamps(hsv, colour, mask, P, ksize=5):
     h_img, w_img = mask.shape
     v_chan = hsv[:, :, 2]
 
-    # join the halo and the over-exposed (whitish) lamp centre
+    # join the halo and the over-exposed (whitish) lamp centre.  A bigger
+    # kernel (ksize=15) also joins lamps covered by a mesh / grid or glare.
     m = cv2.morphologyEx(mask, cv2.MORPH_CLOSE,
-                         cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+                         cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                                   (ksize, ksize)))
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
 
     contours, _ = cv2.findContours(m, cv2.RETR_EXTERNAL,
                                    cv2.CHAIN_APPROX_SIMPLE)
-    max_r = 0.05 * max(h_img, w_img)
+    max_r = 0.15 * max(h_img, w_img)     # close-up lamps can be big
     lamps = []
 
     for c in contours:
@@ -185,7 +188,7 @@ def extract_lamps(hsv, colour, mask, P):
             continue
 
         # ---- local crop around the lamp -----------------------------
-        pad = int(2.4 * r) + 2
+        pad = int(2.1 * r) + 2
         x0, y0 = max(0, int(cx) - pad), max(0, int(cy) - pad)
         x1, y1 = min(w_img, int(cx) + pad), min(h_img, int(cy) + pad)
         vc = v_chan[y0:y1, x0:x1]
@@ -196,13 +199,23 @@ def extract_lamps(hsv, colour, mask, P):
             continue
         core = float(np.percentile(vc[blob > 0], 90))
 
+        # median hue of the lamp's own colour pixels (red wraps around 0/180)
+        hc = hsv[y0:y1, x0:x1, 0].astype(np.int32)
+        own = (blob > 0) & (mask[y0:y1, x0:x1] > 0)
+        hv = hc[own] if own.any() else hc[blob > 0]
+        if colour == "red":
+            hv = np.where(hv > 90, hv - 180, hv)
+        hue_med = float(np.median(hv))
+        sc = hsv[y0:y1, x0:x1, 1]
+        sat_med = float(np.median(sc[own])) if own.any() else 0.0
+
         yy, xx = np.ogrid[y0:y1, x0:x1]
         dist = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
-        ring = (dist > 1.3 * r) & (dist <= 2.2 * r)
+        ring = (dist > 1.25 * r) & (dist <= 1.9 * r)
         if ring.sum() < 8:
             continue
-        # 35th percentile: the dark housing must cover at least ~1/3 of the ring
-        ring_med = float(np.percentile(vc[ring], 35))
+        # 55th percentile: the dark housing must cover ~half or more of the ring
+        ring_med = float(np.percentile(vc[ring], 55))
         contrast = core - ring_med
 
         # ---- nature / background rejection --------------------------
@@ -212,24 +225,35 @@ def extract_lamps(hsv, colour, mask, P):
             continue
 
         lamps.append(dict(colour=colour, cx=cx, cy=cy, r=r, area=area,
-                          contrast=contrast, ring_med=ring_med, contour=c))
+                          contrast=contrast, ring_med=ring_med, hue_med=hue_med, sat_med=sat_med,
+                          contour=c))
     return lamps
+
+
+def _is_duplicate(l, kept):
+    """Same lamp seen twice, or a small piece (mesh cell, glare) inside a
+    bigger lamp that is already kept."""
+    for u in kept:
+        d = math.hypot(u["cx"] - l["cx"], u["cy"] - l["cy"])
+        if u["colour"] == l["colour"] and d < 0.6 * (u["r"] + l["r"]):
+            return True
+        if d < u["r"] and l["r"] < 0.6 * u["r"]:      # lies inside a bigger lamp
+            return True
+    return False
 
 
 def find_lamps(hsv, P):
     masks = colour_masks(hsv, P["s_min"], P["v_min"])
     lamps = []
     for colour, mask in masks.items():
-        lamps += extract_lamps(hsv, colour, mask, P)
+        for ksize in (5, 15):                  # small and large lamps
+            lamps += extract_lamps(hsv, colour, mask, P, ksize)
 
     # remove duplicate detections of the same lamp (same colour)
     lamps.sort(key=lambda l: l["area"], reverse=True)
     unique = []
     for l in lamps:
-        dup = any(u["colour"] == l["colour"] and
-                  math.hypot(u["cx"] - l["cx"], u["cy"] - l["cy"])
-                  < 0.6 * (u["r"] + l["r"]) for u in unique)
-        if not dup:
+        if not _is_duplicate(l, unique):
             unique.append(l)
     return unique
 
@@ -245,10 +269,31 @@ def best_cluster(lamps):
                    if abs(l["cx"] - seed["cx"]) <= 1.5 * r
                    and abs(l["cy"] - seed["cy"]) <= 9 * r
                    and 0.5 <= l["r"] / r <= 2.0]
-        score = sum(l["contrast"] for l in members)
+        score = sum(l["contrast"] * l["r"] * l.get("w", 1.0) *
+                    min(1.0, max(0.4, l.get("sat_med", 255) / 180.0))
+                    for l in members)
         if score > best_score:
             best, best_score = members, score
     return best
+
+
+def rank_clusters(lamps, top=4):
+    """All distinct lamp groups, best score first."""
+    seen, ranked = set(), []
+    for seed in lamps:
+        r = seed["r"]
+        members = [l for l in lamps
+                   if abs(l["cx"] - seed["cx"]) <= 1.5 * r
+                   and abs(l["cy"] - seed["cy"]) <= 9 * r
+                   and 0.5 <= l["r"] / r <= 2.0]
+        key = frozenset(id(l) for l in members)
+        if key in seen:
+            continue
+        seen.add(key)
+        score = sum(l["contrast"] * l["r"] * l.get("w", 1.0) for l in members)
+        ranked.append((score, members))
+    ranked.sort(key=lambda t: t[0], reverse=True)
+    return ranked[:top]
 
 
 def roi_from_lamps(members, shape):
@@ -319,7 +364,7 @@ def refine_roi(members, hsv):
     wy1, wy2 = max(0, int(ly1 - 24 * rmax)), min(h_img, int(ly2 + 12 * rmax))
     crop = v_chan[wy1:wy2, wx1:wx2]
     if crop.size == 0:
-        return fallback
+        return fallback, False
 
     thr = float(np.clip(np.mean([l["ring_med"] for l in members]) + 25,
                         DARK_V, 130))
@@ -345,7 +390,7 @@ def refine_roi(members, hsv):
         if labels[yy, xx] > 0:
             ids.add(int(labels[yy, xx]))
     if not ids:
-        return fallback
+        return fallback, False
     comp = np.isin(labels, list(ids))
 
     # rows: stop where the board narrows to a pole
@@ -368,7 +413,7 @@ def refine_roi(members, hsv):
     sub = comp[top:bot + 1]
     cols = np.where(sub.sum(axis=0) >= 0.2 * sub.shape[0])[0]
     if cols.size == 0:
-        return fallback
+        return fallback, False
 
     x1, x2 = wx1 + int(cols.min()), wx1 + int(cols.max())
     y1, y2 = wy1 + top, wy1 + bot
@@ -381,8 +426,8 @@ def refine_roi(members, hsv):
 
     # sanity: a board is not enormous (dark trees merged) and not tiny
     if w > 14 * rmax or h > 34 * rmax or w < 2 * rmax or h < 2.5 * rmax:
-        return fallback
-    return x1, y1, w, h
+        return fallback, False
+    return (x1, y1, w, h), True
 
 
 def pixel_counts(hsv, roi):
@@ -399,7 +444,8 @@ def pixel_counts(hsv, roi):
 def classify(members, shape, hsv=None):
     """Return a dict with category, pixel counts, confidence, roi, ..."""
     result = dict(category="UNKNOWN", red=0, yellow=0, green=0,
-                  yellow_lamps=0, confidence=0.0, roi=None, lamps=[],
+                  yellow_lamps=0, confidence=0, roi=None, lamps=[],
+                  route="NO ROUTE", route_lamps=0, route_points=[],
                   lamp_mask=np.zeros(shape[:2] + (3,), np.uint8))
     if not members:
         return result
@@ -412,6 +458,18 @@ def classify(members, shape, hsv=None):
         counts[l["colour"]] += cv2.countNonZero(m)
         lamp_count[l["colour"]] += 1
         result["lamp_mask"][m > 0] = BGR[l["colour"]]
+
+    # A small lamp of another colour next to a clearly bigger lamp is glare /
+    # a reflection / a distant light, not a second aspect: ignore it.
+    # (Two lamps of similar size and different colour stay "mixed" = UNKNOWN.)
+    dom_colour = max(counts, key=counts.get)
+    others = sum(v for k, v in counts.items() if k != dom_colour)
+    if others and counts[dom_colour] >= 2 * others:
+        members = [l for l in members if l["colour"] == dom_colour]
+        for c in lamp_count:
+            if c != dom_colour:
+                lamp_count[c] = 0
+                counts[c] = 0
 
     # classify by COUNTING the lit lights
     n_r, n_y, n_g = (lamp_count["red"], lamp_count["yellow"],
@@ -428,7 +486,7 @@ def classify(members, shape, hsv=None):
         category, dominant = "UNKNOWN", None
 
     if dominant is None:
-        confidence = 0.0
+        confidence = 0
     else:
         total = sum(counts.values())
         dominance = counts[dominant] / float(total) if total else 0
@@ -436,8 +494,9 @@ def classify(members, shape, hsv=None):
         confidence = 100.0 * (0.6 * dominance
                               + 0.4 * min(1.0, contrast / 160.0))
 
+    board_found = False
     if hsv is not None:
-        roi = refine_roi(members, hsv)
+        roi, board_found = refine_roi(members, hsv)
         counts = pixel_counts(hsv, roi)      # colour pixels inside the box
     else:
         roi = roi_from_lamps(members, shape)
@@ -445,25 +504,207 @@ def classify(members, shape, hsv=None):
     result.update(category=category, red=counts["red"],
                   yellow=counts["yellow"], green=counts["green"],
                   yellow_lamps=lamp_count["yellow"],
-                  confidence=round(confidence, 1),
-                  roi=roi, lamps=members)
+                  confidence=int(round(confidence)),
+                  roi=roi, lamps=members, board_found=board_found)
     return result
+
+
+def normalize_image(img):
+    """Even out exposure / noise so the same thresholds work on dark,
+    washed-out or noisy photos.  (Image is already resized to STD_WIDTH.)
+
+    - light denoising (JPEG blocks, grain)
+    - lightness stretch: only if the photo does not use the full 0-255 range
+      (colours / hue are left untouched, so lamp colours stay reliable)
+    """
+    out = cv2.fastNlMeansDenoisingColored(img, None, 3, 3, 5, 15)
+    lab = cv2.cvtColor(out, cv2.COLOR_BGR2LAB)
+    light = lab[:, :, 0]
+    lo, hi = np.percentile(light, (1, 99.5))
+    if hi - lo >= 30 and (lo > 12 or hi < 245):
+        stretched = (light.astype(np.float32) - lo) * 255.0 / (hi - lo)
+        lab[:, :, 0] = np.clip(stretched, 0, 255).astype(np.uint8)
+        out = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+    return out
+
+
+def _core_hue(hsv, lamp):
+    """Median hue of the saturated pixels in the middle of a lamp.
+    (red is returned as a small/negative number: -12 ... 13)"""
+    h_img, w_img = hsv.shape[:2]
+    cx, cy, r = int(lamp["cx"]), int(lamp["cy"]), 0.5 * lamp["r"]
+    x0, x1 = max(0, int(cx - r)), min(w_img, int(cx + r) + 1)
+    y0, y1 = max(0, int(cy - r)), min(h_img, int(cy + r) + 1)
+    sub = hsv[y0:y1, x0:x1].reshape(-1, 3).astype(np.int32)
+    sub = sub[(sub[:, 1] >= 80) & (sub[:, 2] >= 150)]
+    if len(sub) < 5:
+        return None
+    hue = np.where(sub[:, 0] > 150, sub[:, 0] - 180, sub[:, 0])
+    return float(np.median(hue))
+
+
+def merge_concentric(lamps, hsv):
+    """One physical lamp can look like two: a red LED lamp has a red rim and an
+    orange/yellow centre.  Lamps of different colour on the same spot are
+    merged into one lamp:
+      - red + yellow : RED if the rim is true red (hue <= 8) or the lamp's
+                       core is red/orange-red (hue <= 13); otherwise YELLOW
+      - other pairs  : the bigger (outer) lamp wins
+    """
+    kept = []
+    for l in sorted(lamps, key=lambda x: x["area"], reverse=True):
+        clash = None
+        for u in kept:
+            if (u["colour"] != l["colour"] and
+                    math.hypot(u["cx"] - l["cx"], u["cy"] - l["cy"])
+                    < 0.5 * max(u["r"], l["r"])):
+                clash = u
+                break
+        if clash is None:
+            kept.append(l)
+            continue
+        pair = (clash, l)
+        red = next((x for x in pair if x["colour"] == "red"), None)
+        yel = next((x for x in pair if x["colour"] == "yellow"), None)
+        if red is not None and yel is not None:
+            outer = clash if clash["r"] >= l["r"] else l
+            core = _core_hue(hsv, outer)
+            is_red = red["hue_med"] <= 8 or (core is not None and core <= 13)
+            winner = red if is_red else yel
+        else:
+            winner = clash if clash["r"] >= l["r"] else l
+        if winner is l:
+            kept.remove(clash)
+            kept.append(l)
+    return kept
+
+
+def _ring_median(v_chan, cx, cy, r, a=1.3, b=2.2, pct=55):
+    h_img, w_img = v_chan.shape
+    pad = int(b * r) + 2
+    x0, y0 = max(0, int(cx) - pad), max(0, int(cy) - pad)
+    x1, y1 = min(w_img, int(cx) + pad), min(h_img, int(cy) + pad)
+    vc = v_chan[y0:y1, x0:x1]
+    yy, xx = np.ogrid[y0:y1, x0:x1]
+    dist = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+    ring = (dist > a * r) & (dist <= b * r)
+    if ring.sum() < 8:
+        return 255.0
+    return float(np.percentile(vc[ring], pct))
+
+
+def detect_route(hsv, members, roi):
+    """Route indicator = 3-5 small WHITE lamps in a diagonal line ABOVE the
+    main signal.  Diagonal going up-left = LEFT, up-right = RIGHT, anything
+    else (vertical, horizontal, nothing found) = NO ROUTE."""
+    out = dict(route="NO ROUTE", route_lamps=0, route_points=[])
+    if not members or roi is None:
+        return out
+    h_img, w_img = hsv.shape[:2]
+    v_chan = hsv[:, :, 2]
+    rmain = float(np.median([l["r"] for l in members]))
+    top_edge = min(l["cy"] for l in members) - rmain      # above the lit lamp
+    rx, ry, rw, rh = roi
+    x1, x2 = max(0, int(rx - 2.0 * rw)), min(w_img, int(rx + 3.0 * rw))
+    y1, y2 = max(0, int(ry - 1.0 * rh)), min(h_img, int(top_edge))
+    if y2 - y1 < 10 or x2 - x1 < 10:
+        return out
+
+    sub = hsv[y1:y2, x1:x2]
+    white = (((sub[:, :, 1] <= 70) & (sub[:, :, 2] >= 215)) * 255).astype(np.uint8)
+    white = cv2.morphologyEx(white, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    contours, _ = cv2.findContours(white, cv2.RETR_EXTERNAL,
+                                   cv2.CHAIN_APPROX_SIMPLE)
+    cands = []
+    for c in contours:
+        area = cv2.contourArea(c)
+        per = cv2.arcLength(c, True)
+        if area < 6 or per == 0:
+            continue
+        if 4 * math.pi * area / (per * per) < 0.5:
+            continue
+        (cx, cy), r = cv2.minEnclosingCircle(c)
+        cx, cy = cx + x1, cy + y1
+        if r < 2 or r > max(1.2 * rmain, 6):             # "small" lamps
+            continue
+        if any(math.hypot(cx - l["cx"], cy - l["cy"]) < 1.5 * (r + l["r"])
+               for l in members):
+            continue
+        if _ring_median(v_chan, cx, cy, r) > 130:        # needs dark housing
+            continue
+        cands.append((cx, cy, r))
+    if len(cands) < 3:
+        return out
+
+    cands = sorted(cands, key=lambda t: -t[2])[:14]
+    best = []
+    for i in range(len(cands)):
+        for j in range(i + 1, len(cands)):
+            (ax, ay, ar), (bx, by, br) = cands[i], cands[j]
+            dx, dy = bx - ax, by - ay
+            length = math.hypot(dx, dy)
+            if length < 2 * (ar + br) * 0.8:
+                continue
+            tol = max(3.0, 0.7 * (ar + br) / 2)
+            group = []
+            for (px, py, pr) in cands:
+                dist = abs(dy * (px - ax) - dx * (py - ay)) / length
+                if dist <= tol and 0.5 <= pr / ar <= 2.0:
+                    group.append((px, py, pr))
+            if len(group) > len(best):
+                best = group
+    if not 3 <= len(best) <= 5:
+        return out
+
+    pts = sorted(best, key=lambda t: t[1])               # top lamp first
+    top, bottom = pts[0], pts[-1]
+    dx = top[0] - bottom[0]
+    rise = bottom[1] - top[1]
+    angle = math.degrees(math.atan2(rise, abs(dx)))     # from horizontal
+    out["route_lamps"] = len(pts)
+    out["route_points"] = [(int(p[0]), int(p[1]), int(p[2])) for p in pts]
+    if 20 <= angle <= 80:
+        out["route"] = "LEFT" if dx < 0 else "RIGHT"
+    return out
 
 
 def analyse_image(image):
     """Resize -> HSV -> lamp detection -> ROI -> classification."""
-    img = resize_standard(image)
-    hsv = cv2.cvtColor(cv2.GaussianBlur(img, (3, 3), 0), cv2.COLOR_BGR2HSV)
+    img = resize_standard(image)              # standard resolution
+    norm = normalize_image(img)               # normalised copy for analysis
+    hsv = cv2.cvtColor(cv2.GaussianBlur(norm, (3, 3), 0), cv2.COLOR_BGR2HSV)
 
-    members = []
-    for P in (STRICT, RELAXED):          # strict first, relaxed as fallback
-        members = best_cluster(find_lamps(hsv, P))
-        if members:
-            break
+    # strict lamps count fully, relaxed ones (dim / mesh-covered) a bit less;
+    # the biggest, most contrasty lamp group = the main signal in the photo
+    lamps = []
+    for P, weight in ((STRICT, 1.0), (RELAXED, 0.7)):
+        for l in find_lamps(hsv, P):
+            l["w"] = weight
+            lamps.append(l)
+    lamps.sort(key=lambda l: l["area"], reverse=True)   # big lamps first
+    unique = []
+    for l in lamps:
+        if not _is_duplicate(l, unique):
+            unique.append(l)
+    unique = merge_concentric(unique, hsv)
+    # A real signal lamp sits inside a dark signal head.  Spots on the ballast,
+    # sunlit leaves, train head-lights etc. have no head around them, so a
+    # group whose dark board is NOT found is heavily down-weighted.
+    members, best_adj = [], 0.0
+    ranking = []
+    for score, group in rank_clusters(unique):
+        _, found = refine_roi(group, hsv)
+        adj = score * (1.0 if found else 0.3)
+        ranking.append((adj, found, group))
+        if adj > best_adj:
+            members, best_adj = group, adj
 
     res = classify(members, img.shape, hsv)
+    res.update(detect_route(hsv, members, res["roi"]))
     res["image"] = img
     res["hsv"] = hsv
+    res["candidates"] = unique
+    res["ranking"] = ranking
     return res
 
 
@@ -491,6 +732,20 @@ def annotate(res):
     else:
         cv2.putText(out, label, (15, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0,
                     (0, 165, 255), 3)
+
+    # route indicator: white lamps, the line through them, and the result
+    pts = res.get("route_points") or []
+    for (px, py, pr) in pts:
+        cv2.circle(out, (px, py), pr + 4, (255, 200, 0), 2)
+    if len(pts) >= 2:
+        cv2.line(out, pts[0][:2], pts[-1][:2], (255, 200, 0), 2)
+    text = "ROUTE: %s (%d lamps)" % (res.get("route", "NO ROUTE"),
+                                     res.get("route_lamps", 0))
+    (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2)
+    ty = out.shape[0] - 12
+    cv2.rectangle(out, (8, ty - th - 8), (16 + tw, ty + 6), (0, 0, 0), -1)
+    cv2.putText(out, text, (12, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
+                (255, 200, 0), 2)
     return out
 
 
@@ -504,7 +759,7 @@ def make_panel(res):
 
     hsv_view = cv2.cvtColor(res["hsv"], cv2.COLOR_HSV2BGR)
     panels = [tag(res["image"], "Original"),
-              tag(hsv_view, "HSV (blurred)"),
+              tag(hsv_view, "Normalised + HSV"),
               tag(res["lamp_mask"], "Detected lamps"),
               tag(annotate(res), "Result")]
     return np.hstack(panels)
@@ -521,33 +776,52 @@ def show_window(title, img, max_w=1600):
 # =====================================================================
 # 8. REPORT, STATISTICS, CHARTS
 # =====================================================================
+def verdict(actual, detected):
+    """Correct if same, Incorrect if different, Unknown if detected UNKNOWN."""
+    if actual is None:
+        return "Unknown" if detected == "UNKNOWN" else "Not evaluated"
+    if detected == actual:
+        return "Correct"
+    if detected == "UNKNOWN":
+        return "Unknown"
+    return "Incorrect"
+
+
 def build_report_df(records):
+    """Excel 'Report' sheet - same values as the printed output."""
     rows = []
     for r in records:
-        actual, det, conf = r["actual"], r["detected"], r["confidence"]
-        if actual == "UNKNOWN":
-            verdict = ("Correct (%.0f%%)" % conf) if det == "UNKNOWN" \
-                else "Incorrect (%.0f%%)" % conf
-        elif det == "UNKNOWN":
-            verdict = "Unknown"
-        elif actual is None:
-            verdict = "Not evaluated (%.0f%%)" % conf
-        elif det == actual:
-            verdict = "Correct (%.0f%%)" % conf
-        else:
-            verdict = "Incorrect (%.0f%%)" % conf
         rows.append({
             "Image Name": r["name"],
-            "Actual Category": actual or "N/A",
-            "Detected Category": det,
+            "Signal File Path": r["path"],
+            "Actual Category": r["actual"].title() if r["actual"] else "N/A",
+            "Detected Colour": r["colour"],
+            "Detected Category": r["category"],
             "Red Pixel Count": r["red"],
             "Yellow Pixel Count": r["yellow"],
             "Green Pixel Count": r["green"],
             "Yellow Lamps Found": r["yellow_lamps"],
-            "Confidence Score (%)": conf,
-            "Classification Result And Confidence Score": verdict,
+            "Route": r["route"],
+            "Route Lamps": r["route_lamps"],
+            "Confidence Score (%)": r["confidence"],
+            "Classification Result": verdict(r["actual"], r["detected"]),
         })
     return pd.DataFrame(rows)
+
+
+def upper_cats(df):
+    """Internal copy with UPPER-case categories (used for statistics)."""
+    d = df.copy()
+    for col in ("Actual Category", "Detected Category"):
+        d[col] = d[col].str.upper()
+    return d
+
+
+def title_cats(table, col):
+    """Display copy: 'DOUBLE YELLOW' -> 'Double Yellow', 'TOTAL' -> 'Total'."""
+    t = table.copy()
+    t[col] = t[col].map(lambda x: str(x).title())
+    return t
 
 
 def build_summary(df):
@@ -724,20 +998,55 @@ DETECTED_COLOUR = {"RED": "Red", "YELLOW": "Yellow",
                    "UNKNOWN": "None"}
 
 
+def result_fields(res):
+    """The values printed on screen AND written to Excel (same source)."""
+    cat = res["category"]
+    return dict(colour=DETECTED_COLOUR[cat], category=cat.title(),
+                red=int(res["red"]), yellow=int(res["yellow"]),
+                green=int(res["green"]), yellow_lamps=int(res["yellow_lamps"]),
+                confidence=int(res["confidence"]), route=res["route"],
+                route_lamps=int(res["route_lamps"]))
+
+
 def print_result(image_name, res):
-    """Per-image output exactly as required by the challenge document."""
+    """Per-image output (challenge format + route indicator)."""
+    fd = result_fields(res)
     cat = res["category"]
     print("\nInput: %s" % image_name)
     print("Output:")
     print("- Image Name: %s" % image_name)
-    print("- Detected Colour: %s" % DETECTED_COLOUR[cat])
-    print("- Red Pixel Count: %d" % res["red"])
-    print("- Yellow Pixel Count: %d" % res["yellow"])
-    print("- Green Pixel Count: %d" % res["green"])
-    print("- Classification: %s" % cat.title())
-    print("- Confidence Score: %.0f%%" % res["confidence"])
+    print("- Detected Colour: %s" % fd["colour"])
+    print("- Red Pixel Count: %d" % fd["red"])
+    print("- Yellow Pixel Count: %d" % fd["yellow"])
+    print("- Green Pixel Count: %d" % fd["green"])
+    print("- Classification: %s" % fd["category"])
+    print("- Confidence Score: %d%%" % fd["confidence"])
+    print("- Route: %s" % fd["route"])
+    print("- Route Lamps: %d" % fd["route_lamps"])
     label = cat + " SIGNAL" if cat != "UNKNOWN" else "UNKNOWN"
     print("\n>>> %s : %s <<<" % (Path(image_name).stem, label))
+
+
+DEBUG = False
+
+
+def print_debug(res):
+    print("\n[debug] lamps accepted by the filters (colour, radius, contrast):")
+    for l in sorted(res["candidates"], key=lambda l: -l["r"])[:15]:
+        print("   %-6s at (%4d,%4d) r=%-3d contrast=%-4d weight=%.1f" %
+              (l["colour"], l["cx"], l["cy"], l["r"], l["contrast"], l.get("w", 1)))
+    print("[debug] lamp groups: score (after head check) / dark head found")
+    for adj, found, g in res["ranking"]:
+        print("   %8.0f  head=%-5s lamps=%s" %
+              (adj, found, [(l["colour"], int(l["r"])) for l in g]))
+
+
+def _tag(img, text):
+    img = img.copy()
+    cv2.rectangle(img, (0, 0), (210, 38), (0, 0, 0), -1)
+    cv2.putText(img, text, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
+                (255, 255, 255), 2)
+    return img
 
 
 def check_one(dataset_dir, out_dir, name):
@@ -760,14 +1069,23 @@ def check_one(dataset_dir, out_dir, name):
         print("\nImage found   :", path)
         print("Dataset folder:", path.parent.name)
         print_result(path.name, res)
+        if DEBUG:
+            print_debug(res)
 
         out = annotate(res)                      # image with GREEN box + label
+        side = np.hstack([_tag(res["image"], "Original"),
+                          _tag(out, "Processed")])
         out_dir.mkdir(parents=True, exist_ok=True)
         saved = out_dir / ("result_%s_%s.png" % (path.parent.name, path.stem))
-        cv2.imwrite(str(saved), out)
+        cv2.imwrite(str(saved), side)
         try:
-            key = show_window("Railway Signal Detection - %s (press any key)"
-                              % path.stem, out, max_w=1200)
+            print("(window: any key = next, d = debug panel, q/Esc = stop)")
+            key = show_window("Original | Processed - %s" % path.stem, side,
+                              max_w=1600)
+            if key == ord("d"):
+                cv2.destroyAllWindows()
+                show_window("Debug panel - %s" % path.stem, make_panel(res),
+                            max_w=1700)
             cv2.destroyAllWindows()
             if key in (27, ord("q")):
                 keep_going = False
@@ -789,12 +1107,12 @@ def interactive(dataset_dir, out_dir):
         if not name:
             continue
         if name.lower() == "all":
-            run_batch(dataset_dir, out_dir, False)
+            run_batch(dataset_dir, out_dir, False, True)
             continue
         check_one(dataset_dir, out_dir, name)
 
 
-def run_batch(dataset_dir, out_dir, show):
+def run_batch(dataset_dir, out_dir, show, show_charts=False):
     files = list_images(dataset_dir)
     if not files:
         print("No images found in", dataset_dir)
@@ -816,9 +1134,11 @@ def run_batch(dataset_dir, out_dir, show):
 
         if image is None:
             print("[%3d] %-28s unreadable -> UNKNOWN" % (i, name))
-            records.append(dict(name=name, actual=actual, detected="UNKNOWN",
-                                red=0, yellow=0, green=0, yellow_lamps=0,
-                                confidence=0.0))
+            records.append(dict(name=name, path=str(path), actual=actual,
+                                detected="UNKNOWN", colour="None",
+                                category="Unknown", red=0, yellow=0, green=0,
+                                yellow_lamps=0, confidence=0,
+                                route="NO ROUTE", route_lamps=0))
             continue
 
         res = analyse_image(image)
@@ -832,11 +1152,9 @@ def run_batch(dataset_dir, out_dir, show):
                                                           path.stem))),
                     annotate(res))
 
-        records.append(dict(name=name, actual=actual,
-                            detected=res["category"], red=res["red"],
-                            yellow=res["yellow"], green=res["green"],
-                            yellow_lamps=res["yellow_lamps"],
-                            confidence=res["confidence"]))
+        fd = result_fields(res)                  # same values as printed above
+        records.append(dict(name=name, path=str(path), actual=actual,
+                            detected=res["category"], **fd))
 
         if gui:
             try:
@@ -849,28 +1167,36 @@ def run_batch(dataset_dir, out_dir, show):
                 print("(No GUI available - continuing without windows.)")
                 gui = False
 
-    df = build_report_df(records)
-    summary = build_summary(df)
-    stats = build_stats(df)
-    charts = make_charts(df, summary, stats, out_dir)
+    df = build_report_df(records)                 # display values (= printed)
+    dfu = upper_cats(df)                          # internal, for statistics
+    summary = build_summary(dfu)
+    stats = build_stats(dfu)
+    charts = make_charts(dfu, summary, stats, out_dir)
+    summary_d = title_cats(summary, "Category")
+    stats_d = title_cats(stats, "Actual Category") if not stats.empty else stats
 
     xlsx = out_dir / "Signal_Report.xlsx"
-    write_excel(df, summary, stats, charts, xlsx)
+    write_excel(df, summary_d, stats_d, charts, xlsx)
 
     print("\n" + "=" * 45)
-    print(summary.to_string(index=False))
-    if not stats.empty:
-        print("\n" + stats.to_string(index=False))
-        unk = int((df["Detected Category"] == "UNKNOWN").sum())
-        wrong = int(df["Classification Result And Confidence Score"]
-                    .str.startswith("Incorrect").sum())
+    print("TASK 4 - DATA ANALYSIS")
+    print("=" * 45)
+    print("Total number of images processed :", len(df))
+    for c in LABELS:
+        print("  %-14s detected: %d" % (c.title(),
+                                       int((dfu["Detected Category"] == c).sum())))
+    print(summary_d.to_string(index=False))
+    if not stats_d.empty:
+        print("\n" + stats_d.to_string(index=False))
+        unk = int((dfu["Detected Category"] == "UNKNOWN").sum())
+        wrong = int((df["Classification Result"] == "Incorrect").sum())
         print("\nIncorrectly classified: %d | Unidentified: %d" % (wrong, unk))
     print("=" * 45)
     print("Excel report :", xlsx)
     print("Charts       :", out_dir)
     print("Result images:", proc_dir)
 
-    if show:
+    if show or show_charts:
         for p in charts:
             try:
                 cv2.imshow(p.stem, cv2.imread(str(p)))
@@ -884,17 +1210,21 @@ def run_batch(dataset_dir, out_dir, show):
 
 
 def main():
+    global DEBUG
     ap = argparse.ArgumentParser(description="Railway Signal Image Analysis")
     ap.add_argument("--dataset", default=str(DEFAULT_DATASET),
                     help="dataset folder (default: ./Dataset)")
     ap.add_argument("--output", default=str(DEFAULT_OUTPUT),
                     help="output folder (default: ./Output)")
     ap.add_argument("--image", help="check one image by name and exit")
+    ap.add_argument("--debug", action="store_true",
+                    help="print the candidate lamps (to tune thresholds)")
     ap.add_argument("--all", action="store_true",
                     help="process the whole dataset and create the report")
     ap.add_argument("--show", action="store_true",
                     help="with --all: display each result window")
     args = ap.parse_args()
+    DEBUG = args.debug
 
     dataset, out_dir = Path(args.dataset), Path(args.output)
     if not dataset.exists():
