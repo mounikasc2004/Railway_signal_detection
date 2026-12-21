@@ -26,9 +26,13 @@ Install:
 """
 
 import argparse
+import csv
+import os
 import math
 import re
 import sys
+import logging
+from datetime import datetime
 from pathlib import Path
 
 import cv2
@@ -43,6 +47,8 @@ import matplotlib.pyplot as plt
 # 1. CONFIGURATION
 # =====================================================================
 BASE_DIR = Path(__file__).resolve().parent
+LOGGER = logging.getLogger("railway_signal")
+LOG_FORMAT = "%(asctime)s | %(levelname)s | %(message)s"
 DEFAULT_DATASET = BASE_DIR / "Dataset"
 DEFAULT_OUTPUT = BASE_DIR / "Output"
 
@@ -93,8 +99,17 @@ def folder_to_category(name):
 
 
 def list_images(dataset_dir):
-    files = [p for p in Path(dataset_dir).rglob("*")
-             if p.is_file() and p.suffix.lower() in EXTENSIONS]
+    """Return supported image files below the dataset directory."""
+    root = Path(dataset_dir)
+    if not root.exists() or not root.is_dir():
+        LOGGER.error("Dataset directory does not exist: %s", root)
+        return []
+    try:
+        files = [p for p in root.rglob("*")
+                 if p.is_file() and p.suffix.lower() in EXTENSIONS]
+    except OSError:
+        LOGGER.exception("Could not scan dataset directory: %s", root)
+        return []
     return sorted(files, key=lambda p: (str(p.parent).lower(), p.name.lower()))
 
 
@@ -118,20 +133,56 @@ def find_images(dataset_dir, name):
 
 
 def load_image(path):
-    """cv2.imread replacement that also works with non-ASCII Windows paths."""
+    """Read an image safely, including paths containing non-ASCII characters."""
     try:
-        data = np.fromfile(str(path), dtype=np.uint8)
-        return cv2.imdecode(data, cv2.IMREAD_COLOR)
-    except Exception:
+        image_path = Path(path)
+        if not image_path.is_file():
+            LOGGER.warning("Image file does not exist: %s", image_path)
+            return None
+        data = np.fromfile(str(image_path), dtype=np.uint8)
+        if data.size == 0:
+            LOGGER.warning("Image file is empty: %s", image_path)
+            return None
+        image = cv2.imdecode(data, cv2.IMREAD_COLOR)
+        if image is None or image.size == 0:
+            LOGGER.warning("OpenCV could not decode image: %s", image_path)
+            return None
+        return image
+    except (OSError, ValueError, cv2.error):
+        LOGGER.exception("Failed to read image: %s", path)
         return None
 
 
 def resize_standard(image):
+    """Resize an image to a standard width while preserving its aspect ratio."""
+    if image is None or not isinstance(image, np.ndarray) or image.size == 0:
+        raise ValueError("Input image is empty or invalid.")
     h, w = image.shape[:2]
+    if h <= 0 or w <= 0:
+        raise ValueError("Input image has invalid dimensions.")
     scale = STD_WIDTH / float(w)
     interp = cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC
-    return cv2.resize(image, (STD_WIDTH, max(1, int(round(h * scale)))),
-                      interpolation=interp)
+    return cv2.resize(
+        image, (STD_WIDTH, max(1, int(round(h * scale)))),
+        interpolation=interp
+    )
+
+
+def save_image(path, image):
+    """Save an image and report failures instead of silently ignoring them."""
+    try:
+        destination = Path(path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if image is None or not isinstance(image, np.ndarray) or image.size == 0:
+            LOGGER.error("Cannot save an empty image: %s", destination)
+            return False
+        success = cv2.imwrite(str(destination), image)
+        if not success:
+            LOGGER.error("OpenCV could not save image: %s", destination)
+        return bool(success)
+    except (OSError, cv2.error):
+        LOGGER.exception("Failed to save image: %s", path)
+        return False
 
 
 # =====================================================================
@@ -225,7 +276,7 @@ def extract_lamps(hsv, colour, mask, P, ksize=5):
             continue
 
         lamps.append(dict(colour=colour, cx=cx, cy=cy, r=r, area=area,
-                          contrast=contrast, ring_med=ring_med, hue_med=hue_med, sat_med=sat_med,
+                          contrast=contrast, ring_med=ring_med, hue_med=hue_med, sat_med=sat_med, core=core,
                           contour=c))
     return lamps
 
@@ -270,7 +321,9 @@ def best_cluster(lamps):
                    and abs(l["cy"] - seed["cy"]) <= 9 * r
                    and 0.5 <= l["r"] / r <= 2.0]
         score = sum(l["contrast"] * l["r"] * l.get("w", 1.0) *
-                    min(1.0, max(0.4, l.get("sat_med", 255) / 180.0))
+                    min(1.0, max(0.4, l.get("sat_med", 255) / 180.0)) *
+                    # a LIT lamp glows (core ~255); leaves / flowers do not
+                    min(1.0, max(0.35, (l.get("core", 255) - 185) / 60.0))
                     for l in members)
         if score > best_score:
             best, best_score = members, score
@@ -392,6 +445,11 @@ def refine_roi(members, hsv):
     if not ids:
         return fallback, False
     comp = np.isin(labels, list(ids))
+    # only the columns around the lamps can belong to this head
+    # (dark trunks, arms or a junction box beside it are not part of it)
+    cx_mid = float(np.mean([l["cx"] for l in members])) - wx1
+    xs = np.arange(comp.shape[1])
+    comp[:, np.abs(xs - cx_mid) > (4.5 * rmax + (lx2 - lx1) / 2.0)] = False
 
     # rows: stop where the board narrows to a pole
     widths = comp.sum(axis=1)
@@ -426,6 +484,10 @@ def refine_roi(members, hsv):
 
     # sanity: a board is not enormous (dark trees merged) and not tiny
     if w > 14 * rmax or h > 34 * rmax or w < 2 * rmax or h < 2.5 * rmax:
+        return fallback, False
+    # a real signal head is a SOLID dark box; branches / shadows are sparse
+    solid = comp[top:bot + 1, int(cols.min()):int(cols.max()) + 1]
+    if solid.size == 0 or float(solid.mean()) < 0.5:
         return fallback, False
     return (x1, y1, w, h), True
 
@@ -705,7 +767,225 @@ def analyse_image(image):
     res["hsv"] = hsv
     res["candidates"] = unique
     res["ranking"] = ranking
+    return finalize(res)
+
+
+# =====================================================================
+# 6b. HUMAN-IN-THE-LOOP (HITL)
+#     The machine decides; when it is unsure, a human confirms or corrects.
+#     Every human decision is stored in Output/human_feedback.csv and is
+#     re-applied automatically the next time the same image is processed.
+# =====================================================================
+REVIEW_CONF = 70                       # below this confidence -> ask a human
+LABEL_KEYS = {"1": "RED", "2": "YELLOW", "3": "DOUBLE YELLOW",
+              "4": "GREEN", "5": "UNKNOWN"}
+FEEDBACK_COLS = ["timestamp", "image_path", "image_name", "machine_category",
+                 "human_category", "action", "points", "reasons"]
+
+
+def review_flags(res):
+    """Reasons why this result should be checked by a human (empty = fine)."""
+    reasons = []
+    if res["category"] == "UNKNOWN":
+        reasons.append("no clear signal or contradicting lights")
+    elif res["confidence"] < REVIEW_CONF:
+        reasons.append("low confidence (%d%%)" % res["confidence"])
+    if res["lamps"] and not res.get("board_found", True):
+        reasons.append("signal board not found")
+    ranked = sorted(res.get("ranking") or [], key=lambda t: -t[0])
+    if len(ranked) >= 2 and ranked[0][0] > 0:
+        c0 = {l["colour"] for l in ranked[0][2]}
+        c1 = {l["colour"] for l in ranked[1][2]}
+        if c1 != c0 and ranked[1][0] >= 0.35 * ranked[0][0]:
+            reasons.append("another lamp group (%s) scored close"
+                           % "/".join(sorted(c1)))
+    return reasons
+
+
+def finalize(res):
+    res["machine_category"] = res["category"]
+    res["review_reasons"] = review_flags(res)
+    res["review_status"] = "Needs Review" if res["review_reasons"] else "Auto"
     return res
+
+
+def lamp_from_click(hsv, pt, radius=40):
+    """Build a lamp from a human click on a lit lamp (finds the coloured,
+    bright blob under / next to the click)."""
+    h_img, w_img = hsv.shape[:2]
+    x, y = int(pt[0]), int(pt[1])
+    x0, x1 = max(0, x - radius), min(w_img, x + radius + 1)
+    y0, y1 = max(0, y - radius), min(h_img, y + radius + 1)
+    sub = hsv[y0:y1, x0:x1]
+    lit = (((sub[:, :, 1] >= 40) & (sub[:, :, 2] >= 140)) * 255).astype(np.uint8)
+    lit = cv2.morphologyEx(lit, cv2.MORPH_CLOSE,
+                           cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    n, labels, stats, cents = cv2.connectedComponentsWithStats(lit, connectivity=8)
+    if n <= 1:
+        return None
+    ly, lx = min(max(y - y0, 0), lit.shape[0] - 1), min(max(x - x0, 0), lit.shape[1] - 1)
+    comp = int(labels[ly, lx])
+    if comp == 0:                                   # nearest coloured blob
+        best, bd = 0, 1e9
+        for i in range(1, n):
+            if stats[i, cv2.CC_STAT_AREA] < 10:
+                continue
+            d = math.hypot(cents[i][0] - lx, cents[i][1] - ly)
+            if d < bd:
+                best, bd = i, d
+        comp = best
+    if comp == 0:
+        return None
+    mask = ((labels == comp) * 255).astype(np.uint8)
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return None
+    c = max(cnts, key=cv2.contourArea)
+    (cx, cy), r = cv2.minEnclosingCircle(c)
+    hv = sub[:, :, 0][labels == comp].astype(np.int32)
+    hv = np.where(hv > 150, hv - 180, hv)
+    hue = float(np.median(hv))
+    colour = "red" if hue <= 13 else ("yellow" if hue <= 36 else "green")
+    c = c + np.array([[[x0, y0]]], dtype=c.dtype)   # back to full-image coords
+    cx, cy = cx + x0, cy + y0
+    v_chan = hsv[:, :, 2]
+    ring = _ring_median(v_chan, cx, cy, max(r, 3.0))
+    core = float(np.percentile(sub[:, :, 2][labels == comp], 90))
+    return dict(colour=colour, cx=cx, cy=cy, r=max(r, 3.0),
+                area=float(cv2.contourArea(c)), contrast=max(60.0, core - ring),
+                ring_med=ring, hue_med=hue,
+                sat_med=float(np.median(sub[:, :, 1][labels == comp])),
+                contour=c, w=1.0)
+
+
+def analyse_with_points(image, points):
+    """Re-analyse an image using lamps that a HUMAN pointed at (std coords)."""
+    img = resize_standard(image)
+    norm = normalize_image(img)
+    hsv = cv2.cvtColor(cv2.GaussianBlur(norm, (3, 3), 0), cv2.COLOR_BGR2HSV)
+    members = []
+    for p in points:
+        lamp = lamp_from_click(hsv, p)
+        if lamp is not None and not _is_duplicate(lamp, members):
+            members.append(lamp)
+    res = classify(members, img.shape, hsv)
+    res.update(detect_route(hsv, members, res["roi"]))
+    res.update(image=img, hsv=hsv, candidates=members, ranking=[],
+               human_points=[tuple(map(int, p)) for p in points])
+    return finalize(res)
+
+
+# ---- stored human decisions ------------------------------------------
+def _feedback_file(out_dir):
+    return Path(out_dir) / "human_feedback.csv"
+
+
+def load_feedback(out_dir):
+    """{image path: last human decision}"""
+    p = _feedback_file(out_dir)
+    if not p.exists():
+        return {}
+    try:
+        with open(p, newline="", encoding="utf-8") as fh:
+            return {row["image_path"]: row for row in csv.DictReader(fh)}
+    except Exception:
+        return {}
+
+
+def save_feedback(out_dir, path, res, human, action):
+    p = _feedback_file(out_dir)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    new = not p.exists()
+    pts = ";".join("%d,%d" % (a, b) for a, b in res.get("human_points", []))
+    with open(p, "a", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=FEEDBACK_COLS)
+        if new:
+            w.writeheader()
+        w.writerow(dict(timestamp=datetime.now().isoformat(timespec="seconds"),
+                        image_path=str(Path(path).resolve()),
+                        image_name=Path(path).name,
+                        machine_category=res["machine_category"],
+                        human_category=human, action=action, points=pts,
+                        reasons=" | ".join(res.get("review_reasons", []))))
+
+
+def override_label(res, category):
+    """Human sets the label directly.  The old box no longer applies."""
+    res = dict(res)                              # work on a copy
+    if category != res["category"]:
+        res["category"] = category
+        res["roi"], res["lamps"] = None, []
+        res["lamp_mask"] = np.zeros_like(res["lamp_mask"])
+        res["board_found"] = False
+    return res
+
+
+def mark_human(res, human, machine, action):
+    res = dict(res)                              # work on a copy
+    res["machine_category"] = machine
+    res["review_reasons"] = []
+    res["review_status"] = "Human Corrected" if human != machine \
+        else "Human Verified"
+    res["confidence"] = 100                     # a human decided
+    res["human_action"] = action
+    return res
+
+
+def apply_feedback(image, res, row):
+    """Re-apply a stored human decision to a freshly analysed image."""
+    machine = res["category"]
+    human = row["human_category"].upper()
+    pts = [tuple(int(v) for v in p.split(",")) for p in row["points"].split(";")
+           if p] if row.get("points") else []
+    if pts:
+        try:
+            res = analyse_with_points(image, pts)
+        except (ValueError, cv2.error, IndexError, KeyError):
+            LOGGER.exception("Could not re-apply saved click feedback.")
+    if human not in LABEL_KEYS.values():
+        LOGGER.warning("Ignoring invalid saved human label: %s", human)
+        return res
+    if res["category"] != human:
+        res = override_label(res, human)
+    return mark_human(res, human, machine, row.get("action", "stored"))
+
+
+def analyse_with_feedback(image, path, fb):
+    res = analyse_image(image)
+    row = fb.get(str(Path(path).resolve()))
+    return apply_feedback(image, res, row) if row else res
+
+
+def pick_points(img, title, max_w=1400):
+    """Show the image; the human clicks each LIT lamp, then presses a key."""
+    h, w = img.shape[:2]
+    scale = min(1.0, max_w / float(w))
+    disp = cv2.resize(img, (int(w * scale), int(h * scale))) if scale < 1 \
+        else img.copy()
+    cv2.rectangle(disp, (0, 0), (disp.shape[1], 34), (0, 0, 0), -1)
+    cv2.putText(disp, "Click each LIT lamp, then press Enter  (Esc = cancel)",
+                (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+    pts = []
+
+    def on_mouse(event, x, y, flags, param):
+        if event == cv2.EVENT_LBUTTONDOWN:
+            pts.append((int(x / scale), int(y / scale)))
+            cv2.circle(disp, (x, y), 9, (255, 0, 255), 2)
+            cv2.imshow(title, disp)
+
+    if not GUI:
+        print("   (GUI is off - cannot click.)")
+        return []
+    try:
+        cv2.namedWindow(title)
+        cv2.setMouseCallback(title, on_mouse)
+        cv2.imshow(title, disp)
+        key = cv2.waitKey(0) & 0xFF
+        cv2.destroyAllWindows()
+    except cv2.error:
+        print("   (No GUI available for clicking.)")
+        return []
+    return [] if key in (27, ord("q")) else pts
 
 
 # =====================================================================
@@ -766,6 +1046,8 @@ def make_panel(res):
 
 
 def show_window(title, img, max_w=1600):
+    if not GUI:
+        return -1
     h, w = img.shape[:2]
     if w > max_w:
         img = cv2.resize(img, (max_w, int(h * max_w / w)))
@@ -804,6 +1086,9 @@ def build_report_df(records):
             "Route": r["route"],
             "Route Lamps": r["route_lamps"],
             "Confidence Score (%)": r["confidence"],
+            "Machine Category": r["machine"],
+            "Review Status": r["review_status"],
+            "Review Reason": r["review_reason"],
             "Classification Result": verdict(r["actual"], r["detected"]),
         })
     return pd.DataFrame(rows)
@@ -1005,7 +1290,10 @@ def result_fields(res):
                 red=int(res["red"]), yellow=int(res["yellow"]),
                 green=int(res["green"]), yellow_lamps=int(res["yellow_lamps"]),
                 confidence=int(res["confidence"]), route=res["route"],
-                route_lamps=int(res["route_lamps"]))
+                route_lamps=int(res["route_lamps"]),
+                review_status=res["review_status"],
+                review_reason=" | ".join(res["review_reasons"]),
+                machine=res["machine_category"].title())
 
 
 def print_result(image_name, res):
@@ -1023,11 +1311,15 @@ def print_result(image_name, res):
     print("- Confidence Score: %d%%" % fd["confidence"])
     print("- Route: %s" % fd["route"])
     print("- Route Lamps: %d" % fd["route_lamps"])
+    print("- Review Status: %s" % fd["review_status"])
+    if fd["review_reason"]:
+        print("- Review Reason: %s" % fd["review_reason"])
     label = cat + " SIGNAL" if cat != "UNKNOWN" else "UNKNOWN"
     print("\n>>> %s : %s <<<" % (Path(image_name).stem, label))
 
 
 DEBUG = False
+GUI = True            # False (--no-gui): never open windows
 
 
 def print_debug(res):
@@ -1049,6 +1341,56 @@ def _tag(img, text):
     return img
 
 
+def human_review(image, res, path, out_dir):
+    """Ask a human to confirm / correct the machine result.  Returns the
+    (possibly new) result and stores the decision."""
+    if res["review_reasons"]:
+        print("\n!! NEEDS HUMAN REVIEW: " + "; ".join(res["review_reasons"]))
+    else:
+        print("\nHuman review (optional):")
+    print("   Enter = accept   |   c = click the lit lamp(s) to correct it")
+    print("   1 Red   2 Yellow   3 Double Yellow   4 Green   5 Unknown   |   s = skip")
+    try:
+        choice = input("   Your decision> ").strip().lower()
+    except EOFError:
+        choice = "s"
+    machine = res["machine_category"]
+
+    if choice in ("s", "skip"):
+        return res
+    if choice == "":
+        new, action = res, "confirmed"
+        human = res["category"]
+    elif choice in LABEL_KEYS:
+        human, action = LABEL_KEYS[choice], "label"
+        new = override_label(res, human)
+    elif choice == "c":
+        pts = pick_points(annotate(res), "Click the lit lamp(s)")
+        if not pts:
+            print("   No lamp clicked - result unchanged.")
+            return res
+        new = analyse_with_points(image, pts)
+        human, action = new["category"], "clicked"
+        print("   Your clicks give: %s" % human.title())
+        try:
+            ans = input("   Enter = accept, or 1-5 to set the label> ").strip()
+        except EOFError:
+            ans = ""
+        if ans in LABEL_KEYS and LABEL_KEYS[ans] != human:
+            human = LABEL_KEYS[ans]
+            new = override_label(new, human)
+            action = "clicked+label"
+    else:
+        print("   Not understood - result unchanged.")
+        return res
+
+    new = mark_human(new, human, machine, action)
+    save_feedback(out_dir, path, new, human, action)
+    print("   Saved your decision (%s) to %s" % (new["review_status"],
+                                                _feedback_file(out_dir)))
+    return new
+
+
 def check_one(dataset_dir, out_dir, name):
     """Search the dataset for `name`, print the aspect, show green-box image."""
     matches = find_images(dataset_dir, name)
@@ -1062,9 +1404,7 @@ def check_one(dataset_dir, out_dir, name):
         if image is None:
             print("Could not read", path)
             continue
-        res = analyse_image(image)
-        label = res["category"] + " SIGNAL" \
-            if res["category"] != "UNKNOWN" else "UNKNOWN (unable to identify)"
+        res = analyse_with_feedback(image, path, load_feedback(out_dir))
 
         print("\nImage found   :", path)
         print("Dataset folder:", path.parent.name)
@@ -1077,7 +1417,7 @@ def check_one(dataset_dir, out_dir, name):
                           _tag(out, "Processed")])
         out_dir.mkdir(parents=True, exist_ok=True)
         saved = out_dir / ("result_%s_%s.png" % (path.parent.name, path.stem))
-        cv2.imwrite(str(saved), side)
+        save_image(saved, side)
         try:
             print("(window: any key = next, d = debug panel, q/Esc = stop)")
             key = show_window("Original | Processed - %s" % path.stem, side,
@@ -1091,6 +1431,21 @@ def check_one(dataset_dir, out_dir, name):
                 keep_going = False
         except cv2.error:
             print("(No GUI available - result image saved to %s)" % saved)
+
+        if not keep_going:
+            break
+        # ---- human in the loop: confirm or correct ----------------------
+        new = human_review(image, res, path, out_dir)
+        if new is not res:
+            print_result(path.name, new)
+            side = np.hstack([_tag(new["image"], "Original"),
+                              _tag(annotate(new), "Processed (human reviewed)")])
+            save_image(saved, side)
+            try:
+                show_window("Reviewed - %s" % path.stem, side, max_w=1600)
+                cv2.destroyAllWindows()
+            except cv2.error:
+                pass
     return keep_going
 
 
@@ -1107,12 +1462,20 @@ def interactive(dataset_dir, out_dir):
         if not name:
             continue
         if name.lower() == "all":
-            run_batch(dataset_dir, out_dir, False, True)
+            run_batch(dataset_dir, out_dir, False, True, review=None)
             continue
         check_one(dataset_dir, out_dir, name)
 
 
-def run_batch(dataset_dir, out_dir, show, show_charts=False):
+def make_record(path, actual, res):
+    """One report row = exactly the values that are printed."""
+    return dict(name=Path(path).name, path=str(path), actual=actual,
+                detected=res["category"], **result_fields(res))
+
+
+def run_batch(dataset_dir, out_dir, show, show_charts=False, review=False):
+    """review: True = walk through uncertain images with a human,
+    False = only flag them, None = ask."""
     files = list_images(dataset_dir)
     if not files:
         print("No images found in", dataset_dir)
@@ -1123,6 +1486,8 @@ def run_batch(dataset_dir, out_dir, show, show_charts=False):
     proc_dir.mkdir(exist_ok=True)
 
     records = []
+    flagged = []                                  # (index, path, res)
+    fb = load_feedback(out_dir)                   # earlier human decisions
     gui = show
     print("\nProcessing %d images...\n" % len(files))
 
@@ -1138,23 +1503,25 @@ def run_batch(dataset_dir, out_dir, show, show_charts=False):
                                 detected="UNKNOWN", colour="None",
                                 category="Unknown", red=0, yellow=0, green=0,
                                 yellow_lamps=0, confidence=0,
-                                route="NO ROUTE", route_lamps=0))
+                                route="NO ROUTE", route_lamps=0,
+                                review_status="Needs Review",
+                                review_reason="image unreadable",
+                                machine="Unknown"))
             continue
 
-        res = analyse_image(image)
+        res = analyse_with_feedback(image, path, fb)
         panel = make_panel(res)
-        cv2.imwrite(str(proc_dir / ("%s_%s.png" % (path.parent.name, path.stem))),
-                    panel)
+        save_image(proc_dir / ("%s_%s.png" % (path.parent.name, path.stem)),
+                   panel)
 
         print("\n[%d/%d]  folder: %s" % (i, len(files), path.parent.name))
         print_result(name, res)
-        cv2.imwrite(str(proc_dir / ("%s_%s_result.png" % (path.parent.name,
-                                                          path.stem))),
-                    annotate(res))
+        save_image(proc_dir / ("%s_%s_result.png" % (
+            path.parent.name, path.stem)), annotate(res))
 
-        fd = result_fields(res)                  # same values as printed above
-        records.append(dict(name=name, path=str(path), actual=actual,
-                            detected=res["category"], **fd))
+        records.append(make_record(path, actual, res))   # same as printed
+        if res["review_status"] == "Needs Review":
+            flagged.append((len(records) - 1, path, res))
 
         if gui:
             try:
@@ -1166,6 +1533,39 @@ def run_batch(dataset_dir, out_dir, show, show_charts=False):
             except cv2.error:
                 print("(No GUI available - continuing without windows.)")
                 gui = False
+
+    # ---- human in the loop: uncertain images --------------------------
+    if flagged:
+        print("\n" + "-" * 45)
+        print("%d image(s) NEED HUMAN REVIEW:" % len(flagged))
+        for _, p, r in flagged:
+            print("  - %-22s %s" % (p.name, "; ".join(r["review_reasons"])))
+        if review is None:
+            try:
+                review = input("Review them now? [y/N] ").strip().lower() == "y"
+            except EOFError:
+                review = False
+        if review:
+            for n, (idx, p, r) in enumerate(flagged, 1):
+                image = load_image(p)
+                print("\n--- Human review %d/%d ---" % (n, len(flagged)))
+                print_result(p.name, r)
+                try:
+                    side = np.hstack([_tag(r["image"], "Original"),
+                                      _tag(annotate(r), "Processed")])
+                    show_window("Review %d/%d - %s" % (n, len(flagged), p.name),
+                                side, max_w=1600)
+                    cv2.destroyAllWindows()
+                except cv2.error:
+                    pass
+                new = human_review(image, r, p, out_dir)
+                if new is not r:
+                    records[idx] = make_record(p, records[idx]["actual"], new)
+                    save_image(proc_dir / ("%s_%s_result.png" % (
+                        p.parent.name, p.stem)), annotate(new))
+        else:
+            print("(Not reviewed now. Run with --review, or check them one by "
+                  "one in the interactive mode.)")
 
     df = build_report_df(records)                 # display values (= printed)
     dfu = upper_cats(df)                          # internal, for statistics
@@ -1192,11 +1592,14 @@ def run_batch(dataset_dir, out_dir, show, show_charts=False):
         wrong = int((df["Classification Result"] == "Incorrect").sum())
         print("\nIncorrectly classified: %d | Unidentified: %d" % (wrong, unk))
     print("=" * 45)
+    n_rev = int((df["Review Status"] == "Needs Review").sum())
+    n_hum = int(df["Review Status"].str.startswith("Human").sum())
+    print("Human review : %d still need review, %d human-reviewed" % (n_rev, n_hum))
     print("Excel report :", xlsx)
     print("Charts       :", out_dir)
     print("Result images:", proc_dir)
 
-    if show or show_charts:
+    if (show or show_charts) and GUI:
         for p in charts:
             try:
                 cv2.imshow(p.stem, cv2.imread(str(p)))
@@ -1210,7 +1613,7 @@ def run_batch(dataset_dir, out_dir, show, show_charts=False):
 
 
 def main():
-    global DEBUG
+    global DEBUG, GUI
     ap = argparse.ArgumentParser(description="Railway Signal Image Analysis")
     ap.add_argument("--dataset", default=str(DEFAULT_DATASET),
                     help="dataset folder (default: ./Dataset)")
@@ -1221,18 +1624,36 @@ def main():
                     help="print the candidate lamps (to tune thresholds)")
     ap.add_argument("--all", action="store_true",
                     help="process the whole dataset and create the report")
+    ap.add_argument("--review", action="store_true",
+                    help="with --all: walk through uncertain images with a human")
+    ap.add_argument("--no-gui", action="store_true",
+                    help="never open windows (servers / automated runs)")
     ap.add_argument("--show", action="store_true",
                     help="with --all: display each result window")
     args = ap.parse_args()
+    logging.basicConfig(
+        level=logging.DEBUG if args.debug else logging.INFO,
+        format=LOG_FORMAT,
+        handlers=[
+            logging.StreamHandler(),
+            logging.FileHandler(BASE_DIR / "railway_signal.log", encoding="utf-8")
+        ]
+    )
     DEBUG = args.debug
+    env_no_gui = os.environ.get("RAILWAY_NO_GUI", "").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+    GUI = not (args.no_gui or env_no_gui)
 
-    dataset, out_dir = Path(args.dataset), Path(args.output)
-    if not dataset.exists():
-        print("Dataset folder not found:", dataset)
-        sys.exit(1)
+    dataset = Path(args.dataset).expanduser().resolve()
+    out_dir = Path(args.output).expanduser().resolve()
+    if not dataset.exists() or not dataset.is_dir():
+        ap.error("Dataset folder does not exist or is not a directory: %s" % dataset)
+    if args.all and args.image:
+        ap.error("Use either --all or --image, not both.")
 
     if args.all:
-        run_batch(dataset, out_dir, args.show)
+        run_batch(dataset, out_dir, args.show, review=args.review)
     elif args.image:
         check_one(dataset, out_dir, args.image)
     else:
@@ -1240,4 +1661,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nOperation cancelled by user.")
+    except Exception:
+        logging.basicConfig(level=logging.ERROR, format=LOG_FORMAT)
+        LOGGER.exception("Unexpected application error.")
+        raise
